@@ -296,3 +296,45 @@ def push(c):
             try:deliver('PUSH',{'token':d['token'],'message':'RentGo update','id':n['id']})
             except HTTPException:sent=False
         c.execute('UPDATE notification SET attempts=attempts+1,sent_at=CASE WHEN %s THEN now() END WHERE id=%s',(sent,n['id']))
+
+class Reprice(Note):
+    total:Decimal=Field(gt=0,max_digits=12,decimal_places=2)
+    evidence:UUID
+    due_at:AwareDatetime
+@app.post('/api/bookings/{i}/agreed-price')
+def reprice(i:UUID,x:Reprice,u=Depends(user),c=Depends(db)):
+    b=booking(c,i);owner(b,u);live(b,'ST-03','ST-04')
+    require(c.execute("SELECT 1 FROM document WHERE id=%s AND booking_id=%s AND kind='consent' AND deleted_at IS NULL",(x.evidence,i)).fetchone(),'Consent required',409)
+    previous=c.execute("SELECT amount FROM arrangement WHERE booking_id=%s AND kind='agreed total' ORDER BY id DESC LIMIT 1",(i,)).fetchone()
+    old=previous['amount'] if previous else b['total']
+    require(x.total<old,'Only an agreed reduction is supported',409)
+    c.execute("INSERT INTO arrangement(booking_id,approved_by,kind,amount,due_at,agreement) VALUES(%s,%s,'agreed total',%s,%s,%s)",(i,u['id'],x.total,x.due_at,str(x.evidence)+' '+x.reason))
+    c.execute("INSERT INTO ledger(booking_id,actor,kind,amount,reason) VALUES(%s,%s,'price_credit',%s,%s)",(i,u['id'],old-x.total,x.reason))
+    event(c,i,u['id'],'Agreed price reduction',x.reason)
+    notify(c,b['customer'],i,'Agreed price and Cash balance updated')
+    return {'net_due':str(due(c,i))}
+class Availability(Body):
+    state:Literal['available','maintenance']
+@app.put('/api/vehicles/{v}/availability')
+def availability(v:UUID,x:Availability,u=Depends(user),c=Depends(db)):
+    require('owner' in u['roles'])
+    require(c.execute('UPDATE vehicle SET operational=%s WHERE id=%s AND owner_id=%s',(x.state,v,u['id'])).rowcount)
+    return {'state':x.state}
+class Intervention(Note):
+    action:Literal['cancel','restore']
+    evidence:UUID
+@app.post('/api/admin/bookings/{i}/intervene')
+def intervene(i:UUID,x:Intervention,u=Depends(user),c=Depends(db)):
+    admin(u);b=booking(c,i)
+    require(c.execute('SELECT 1 FROM document WHERE id=%s AND booking_id=%s AND deleted_at IS NULL',(x.evidence,i)).fetchone(),'Evidence required',409)
+    require(not c.execute('SELECT 1 FROM ledger WHERE booking_id=%s',(i,)).fetchone(),'Resolve Cash history separately',409)
+    if x.action=='cancel':
+        live(b,'ST-01','ST-02')
+        c.execute("UPDATE cancellation SET state='waived',reason=%s,settled_at=now() WHERE booking_id=%s AND state='pending'",(x.reason,i))
+        target='ST-05'
+    else:
+        live(b,'ST-06','ST-05')
+        require(b['clock']<deadline(b),'Cannot restore past the deadline without rescheduling',409)
+        require(c.execute("SELECT 1 FROM vehicle WHERE id=%s AND listing='published' AND operational='available' FOR UPDATE",(b['vehicle_id'],)).fetchone(),'Unavailable',409)
+        target='ST-01'
+    return transition(c,b,u,target,'Admin intervention',str(x.evidence)+' '+x.reason)
