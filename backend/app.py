@@ -53,6 +53,7 @@ def register(x:Signup,c=Depends(db)):
     return {'id':i}
 @app.post('/api/auth/login')
 def login(x:Credentials,response:Response,c=Depends(db)):
+    operations.limit('login'+x.phone)
     r=c.execute('SELECT id,password_hash,locked FROM account WHERE phone=%s',(x.phone,)).fetchone()
     try: hasher.verify(r['password_hash'] if r else dummy,x.password.get_secret_value())
     except (VerificationError,InvalidHashError): raise HTTPException(401,'Invalid credentials')
@@ -127,7 +128,7 @@ def transition(c,b,u,status,kind,reason=None):
 def cancel(i:UUID,u=Depends(user),c=Depends(db)):
     b=booking(c,i)
     require(b['customer']==u['id'])
-    require(b['status']=='ST-01' and b['pickup']-b['clock']>=timedelta(hours=24),'Cancellation unavailable',409)
+    require(b['status']=='ST-01' and b['clock']<operations.deadline(b),'Cancellation unavailable',409)
     fee=(b['total']*b['fee_percent']/100).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
     c.execute('INSERT INTO cancellation(booking_id,fee,state) VALUES(%s,%s,%s)',(i,fee,'pending' if fee else 'free'))
     return dict(transition(c,b,u,'ST-02' if fee else 'ST-05','Cancellation requested'),fee=str(fee))
@@ -146,3 +147,5 @@ def settle(i:UUID,x:Settlement,u=Depends(user),c=Depends(db)):
 @app.get('/api/notifications')
 def inbox(u=Depends(user),c=Depends(db)):
     return c.execute('SELECT * FROM notification WHERE recipient=%s ORDER BY id DESC',(u['id'],)).fetchall()
+
+from backend import operations
